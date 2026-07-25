@@ -89,6 +89,15 @@ extension timeval {
 
     init(timeIntervalSince1970: TimeInterval) {
         let (integral, fractional) = modf(timeIntervalSince1970)
-        self.init(tv_sec: time_t(integral), tv_usec: suseconds_t(1.0e6 * fractional))
+        // `.init(...)` rather than `time_t(...)` / `suseconds_t(...)`: the field
+        // types are NOT those typealiases everywhere. On Windows `timeval` is
+        // WinSock's, whose `tv_sec` is `long` (32-bit) while `time_t` is 64-bit, so
+        // naming `time_t` here fails to convert. Letting each argument take the
+        // field's own contextual type is correct on every platform.
+        //
+        // NB this narrows where `tv_sec` is 32-bit, so a date past 2038 traps rather
+        // than silently truncating. That ceiling belongs to Win32 `timeval`, not to
+        // this initializer -- there is nowhere wider to put the value.
+        self.init(tv_sec: .init(integral), tv_usec: .init(1.0e6 * fractional))
     }
 }

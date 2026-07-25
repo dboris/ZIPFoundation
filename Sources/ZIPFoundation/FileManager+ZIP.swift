@@ -323,7 +323,22 @@ extension POSIXError {
 
     init(_ code: Int32, path: String) {
         let errorCode = POSIXError.Code(rawValue: code) ?? .EPERM
+#if canImport(Darwin)
         self = .init(errorCode, userInfo: [NSFilePathErrorKey: path])
+#else
+        // `POSIXError(_:userInfo:)` comes from `_BridgedStoredNSError`, i.e. from a
+        // POSIXError that is backed by an NSError. swift-foundation's
+        // `#if !FOUNDATION_FRAMEWORK` arm declares POSIXError as a plain value type
+        // with only `init(_:)`, so there is nowhere for userInfo to go and the path
+        // cannot be carried. The code is preserved; the path is lost.
+        //
+        // Note this is lossier than it strictly has to be on
+        // swift-corelibs-foundation, whose POSIXError IS _BridgedStoredNSError --
+        // but "does this initializer exist" is not something `#if` can ask, and one
+        // uniform non-Apple arm beats a per-distribution guess. The faithful fix
+        // belongs on the Foundation side, not here.
+        self = .init(errorCode)
+#endif
     }
 }
 

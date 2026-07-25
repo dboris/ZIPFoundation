@@ -181,6 +181,12 @@ extension Data {
             var inputChunk = try await provider(position, readSize)
             zipCRC32 = inputChunk.crc32(checksum: zipCRC32)
             stream.avail_in = UInt32(inputChunk.count)
+            // The deflated output for THIS input chunk, buffered so that the async
+            // `consumer` can be awaited outside the synchronous
+            // `withUnsafeMutableBytes` closure below. Bounded by one input chunk's
+            // deflate expansion (deflate never grows data by more than a few
+            // percent), so this is a small constant, not the whole archive.
+            var outputChunks: [Data] = []
             try inputChunk.withUnsafeMutableBytes { (rawBufferPointer) in
                 if let baseAddress = rawBufferPointer.baseAddress {
                     let pointer = baseAddress.assumingMemoryBound(to: UInt8.self)
@@ -192,8 +198,8 @@ extension Data {
                     stream.next_in = nil
                     flush = Z_FINISH
                 }
-                var outputChunk = Data(count: bufferSize)
                 repeat {
+                    var outputChunk = Data(count: bufferSize)
                     stream.avail_out = UInt32(bufferSize)
                     try outputChunk.withUnsafeMutableBytes { (rawBufferPointer) in
                         guard let baseAddress = rawBufferPointer.baseAddress, rawBufferPointer.count > 0 else {
@@ -206,8 +212,16 @@ extension Data {
                     guard result >= Z_OK else { throw CompressionError.corruptedData }
 
                     outputChunk.count = bufferSize - Int(stream.avail_out)
-                    try await consumer(outputChunk)
+                    // Collected here and consumed AFTER this closure returns -- see
+                    // the note at `outputChunks`.
+                    outputChunks.append(outputChunk)
                 } while stream.avail_out == 0
+            }
+            // `consumer` is async; `withUnsafeMutableBytes` is not. Awaiting inside
+            // it is what made this arm uncompilable, so the await happens out here,
+            // where the input pointer is no longer borrowed. Order is preserved.
+            for outputChunk in outputChunks {
+                try await consumer(outputChunk)
             }
             position += Int64(readSize)
         } while flush != Z_FINISH
@@ -226,6 +240,13 @@ extension Data {
             stream.avail_in = UInt32(bufferSize)
             var chunk = try await provider(position, bufferSize)
             position += Int64(chunk.count)
+            // The inflated output for THIS input chunk, buffered so the async
+            // `consumer` can be awaited outside the synchronous
+            // `withUnsafeMutableBytes` closure below. Unlike deflate, inflate CAN
+            // expand a chunk a great deal, so this trades peak memory for
+            // correctness -- the alternative is re-entering the closure per output
+            // chunk and re-deriving `next_in` from `avail_in`, a much larger change.
+            var outputChunks: [Data] = []
             try chunk.withUnsafeMutableBytes { (rawBufferPointer) in
                 if let baseAddress = rawBufferPointer.baseAddress, rawBufferPointer.count > 0 {
                     let pointer = baseAddress.assumingMemoryBound(to: UInt8.self)
@@ -249,10 +270,16 @@ extension Data {
                         }
                         let remainingLength = UInt32(bufferSize) - stream.avail_out
                         outputData.count = Int(remainingLength)
-                        try await consumer(outputData)
+                        // Consumed after this closure returns; the checksum stays
+                        // here so it is still folded in stream order.
+                        outputChunks.append(outputData)
                         if !skipCRC32 { unzipCRC32 = outputData.crc32(checksum: unzipCRC32) }
                     } while stream.avail_out == 0
                 }
+            }
+            // The await, out here, where the input pointer is no longer borrowed.
+            for outputData in outputChunks {
+                try await consumer(outputData)
             }
         } while result != Z_STREAM_END
         return unzipCRC32
