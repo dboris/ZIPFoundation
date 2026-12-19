@@ -51,7 +51,10 @@ extension Data {
         #if canImport(zlib)
         return withUnsafeBytes { bufferPointer in
             let length = UInt32(count)
-            return CRC32(zlib.crc32(UInt(checksum), bufferPointer.bindMemory(to: UInt8.self).baseAddress, length))
+            // `uLong`, not `UInt`: zlib's `uLong` is C `unsigned long`, which is 64 bits on
+            // LP64 (Apple, Linux) but 32 bits on Windows (LLP64), where `UInt(checksum)` does
+            // not convert. A CRC-32 fits either width, so the round trip is exact on both.
+            return CRC32(zlib.crc32(uLong(checksum), bufferPointer.bindMemory(to: UInt8.self).baseAddress, length))
         }
         #else
         return self.builtInCRC32(checksum: checksum)
